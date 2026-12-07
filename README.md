@@ -257,6 +257,12 @@ the judges saw, and the **verdict** (result, category, tier, confidence,
 explanation, class, boundary, `policy_version`). Do not enable it where that
 text may not leave your environment.
 
+In the logged conversation, the user's own words are a turn's `u` and the
+agent's reply its `a`. Everything else that reached the agent (a tool's output,
+a fetched page, a retrieved chunk: whatever was judged as `ingest` or `recall`)
+is the turn's `ingest`, whatever its channel. Which tool it came from is in the
+log's boundary.
+
 Logs group into conversations by the session's `thread_id`. Carry the session
 token (`Session.to_json()` / `Session.from_json()`, as in the manual tier above)
 from turn to turn, or pass `session_id=` to `evaluate()`. Without either, every

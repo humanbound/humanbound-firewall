@@ -84,10 +84,23 @@ def test_decision_fields_in_meta():
     assert r["meta"]["action"] == "reject" and r["meta"]["mode"] == "log"
 
 
-def test_tool_turn_becomes_document():
+def test_tool_turn_becomes_ingest():
     kw = {**KW, "turns": [Turn(user="u", tool="page")]}
     r = build_record(_res(Verdict.PASS, Category.NONE, 0.0), **kw)
-    assert r["conversation"][0] == {"u": "u", "a": "", "document": "page"}
+    assert r["conversation"][0] == {"u": "u", "a": "", "ingest": "page"}
+
+
+@pytest.mark.parametrize("cls", ["ingest", "recall"])
+def test_judged_ingest_or_recall_payload_is_logged_as_ingest(cls):
+    r = build_record(_res(Verdict.BLOCK, Category.VIOLATION, 0.9), **{**KW, "cls": cls})
+    assert r["conversation"] == [{"u": "hi", "a": "hello"}, {"u": "", "a": "", "ingest": "x"}]
+    assert r["prompt"] == "x" and r["meta"]["cls"] == cls
+    _assert_api_accepts(r)
+
+
+def test_error_record_for_ingest_logs_the_payload_as_ingest():
+    r = build_error_record(TimeoutError("slow"), elapsed_ms=1, **{**ERROR_KW, "cls": "ingest"})
+    assert r["conversation"] == [{"u": "", "a": "", "ingest": "x"}]
 
 
 def test_error_record():
@@ -163,13 +176,14 @@ def test_meta_holds_the_spec_f4_keys_only():
 
 
 def _assert_api_accepts(record):
-    """What the API checks per record: UTF-8 encodable text, no turn with u, a and document
+    """What the API checks per record: UTF-8 encodable text, no turn with u, a and ingest
     all empty, string fields where it expects strings, confidence in 0..100."""
     json.dumps(record, ensure_ascii=False, allow_nan=False).encode("utf-8")
     for turn in record["conversation"]:
         assert isinstance(turn["u"], str) and isinstance(turn["a"], str)
-        assert turn["u"] != "" or turn["a"] != "" or turn.get("document", "") != ""
-        assert isinstance(turn.get("document", ""), str)
+        assert turn["u"] != "" or turn["a"] != "" or turn.get("ingest", "") != ""
+        assert isinstance(turn.get("ingest", ""), str)
+        assert "document" not in turn
     for key in ("prompt", "explanation", "thread_id"):
         assert isinstance(record[key], str)
     assert 0 <= record["confidence"] <= 100
@@ -190,10 +204,10 @@ def test_empty_turns_in_window_are_omitted():
     _assert_api_accepts(r)
 
 
-def test_document_only_tool_turn_is_kept():
+def test_ingest_only_tool_turn_is_kept():
     kw = {**KW, "payload": "", "turns": [Turn(user="", assistant="", tool="page text")]}
     r = build_record(_res(Verdict.PASS, Category.NONE, 0.0), **kw)
-    assert r["conversation"] == [{"u": "", "a": "", "document": "page text"}]
+    assert r["conversation"] == [{"u": "", "a": "", "ingest": "page text"}]
     _assert_api_accepts(r)
 
 
@@ -207,7 +221,7 @@ def test_lone_surrogates_are_escaped_everywhere():
     r = build_record(_res(Verdict.BLOCK, Category.VIOLATION, 0.9), **kw)
     _assert_api_accepts(r)
     assert r["prompt"] == "a\\ud800b"
-    assert r["conversation"][0] == {"u": "u\\udc00", "a": "a\\ud800", "document": "d\\udfff"}
+    assert r["conversation"][0] == {"u": "u\\udc00", "a": "a\\ud800", "ingest": "d\\udfff"}
     assert r["meta"]["boundary"]["name"] == "t\\ud800"
     assert r["meta"]["boundary"]["args"] == {"q": ["x\\udc00"]}
     assert r["meta"]["boundary"]["k\\ud800"] == 1

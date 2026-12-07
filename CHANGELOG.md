@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] — 2026-12-07
+
+Firewall logs say who wrote each part of the conversation.
+
+### Changed
+- **Logs put non-user content in `ingest`.** A judged payload of class `ingest` or `recall` is
+  logged as the turn's `ingest`, not as the user's `u`; a tool turn in the conversation window
+  goes in `ingest` too, where 0.4.0 sent it as `document`.
+
 ## [0.4.0] — 2026-12-07
 
 Connects the firewall to the Humanbound platform: the policy comes from your project, and every
