@@ -11,22 +11,29 @@ Tier 3:   LLM-as-a-judge (deep contextual analysis for uncertain cases)
 
 import concurrent.futures
 import logging
+import os
 import re
+import tempfile
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import requests
 
+from . import sync as _sync
 from .cache import PromptCache
-from .config import load_config
+from .config import config_from_dict, load_config
 from .guard import Decision, Guard
 from .judge import build_system_prompt
 from .llm import Provider, ProviderIntegration, ProviderName, get_llm_streamer
 from .metrics import Metrics
 from .models import CLASSES, AgentConfig, Category, EvalResult, Turn, Verdict
 from .session import Session
+from .sync import LogSender, PolicySyncError, build_error_record, build_record
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_API_URL = "https://api.humanbound.ai/api"
 
 __all__ = ["Firewall", "AttackDetector", "AttackDetectorEnsemble", "CLASSES"]
 
@@ -193,6 +200,104 @@ class AttackDetectorEnsemble:
 
 
 # ---------------------------------------------------------------------------
+# Project policy sync (from_project / sync)
+# ---------------------------------------------------------------------------
+
+_FROM_CONFIG_KEYWORDS = frozenset(
+    {
+        "provider",
+        "model_path",
+        "detector_script",
+        "attack_detectors",
+        "consensus",
+        "classes",
+        "mode",
+        "mode_by_class",
+        "fail",
+        "on_decision",
+        "withheld_template",
+        "on_refusal",
+    }
+)
+_ON_SYNC_FAIL = ("raise", "fallback_to_cache")
+_AUTH_ERRORS = (401, 403)  # a wrong key is a configuration error, not an outage
+
+
+@dataclass
+class _ProjectSync:
+    """What from_project keeps so that sync() can refetch the policy."""
+
+    project_id: str
+    api_key: str = field(repr=False)
+    base_url: str
+    cache_path: Path | None
+    on_sync_fail: str
+    settings: dict = field(default_factory=dict)
+
+    def parse(self, doc: dict, source: str | None = None) -> AgentConfig:
+        """The AgentConfig for a policy document, local settings applied over its own."""
+        source = source or f"project {self.project_id}"
+        try:
+            for key in ("scope", "intents", "settings"):
+                if not isinstance(doc.get(key) or {}, dict):
+                    raise ValueError(f"{key} must be a mapping")
+            merged = {**doc, "settings": {**(doc.get("settings") or {}), **self.settings}}
+            return config_from_dict(merged, source=source)
+        except (ValueError, TypeError, AttributeError) as e:
+            # A well-formed body of the wrong shape is as unusable as an unparsable one.
+            raise PolicySyncError(f"invalid policy from {source}: {e}") from e
+
+    def write_cache(self, doc: dict) -> None:
+        """Write the fetched document to cache_path atomically; a failure only warns."""
+        if self.cache_path is None:
+            return
+        import yaml
+
+        tmp = None
+        try:
+            fd, tmp = tempfile.mkstemp(
+                dir=self.cache_path.parent, prefix=f".{self.cache_path.name}.", suffix=".tmp"
+            )
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                yaml.safe_dump(doc, f, sort_keys=False, allow_unicode=True)
+            os.replace(tmp, self.cache_path)
+            tmp = None
+        except Exception as e:  # noqa: BLE001 - the cache is best effort
+            logger.warning("Could not write the policy cache %s: %s", self.cache_path, e)
+        finally:
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+
+    def load_cache(self, cause: PolicySyncError) -> AgentConfig:
+        """The cached policy after a failed fetch; PolicySyncError if there is none."""
+        import yaml
+
+        path = self.cache_path
+        if path is None or not path.exists():
+            raise PolicySyncError(
+                f"{cause}; no policy cache at {path}", status=cause.status
+            ) from cause
+        try:
+            with open(path, encoding="utf-8") as f:
+                doc = yaml.safe_load(f)
+            config = self.parse(doc if isinstance(doc, dict) else {}, source=str(path))
+        except (OSError, yaml.YAMLError) as e:
+            raise PolicySyncError(
+                f"{cause}; policy cache {path} unreadable: {e}", status=cause.status
+            ) from cause
+        logger.warning(
+            "%s; using the cached policy at %s (policy_version %r)",
+            cause,
+            path,
+            config.policy_version,
+        )
+        return config
+
+
+# ---------------------------------------------------------------------------
 # Firewall
 # ---------------------------------------------------------------------------
 
@@ -221,13 +326,16 @@ class Firewall:
         on_decision=None,
         withheld_template: str | None = None,
         on_refusal: str = "block",
+        log_sender: LogSender | None = None,
     ):
         """Deployment choices (classes, mode, fail, on_decision, withheld_template) are the
         Guard's; `mode` defaults to the policy file's settings.mode. See guard.Guard.
 
         `on_refusal` is what a Tier 3 judge that refuses to evaluate the payload means (Claude's
         `refusal` stop, an Azure OpenAI content filter): "block" (the default: the provider's
-        safety layer judged the text harmful) or "review" (uncertain, decided by `fail`)."""
+        safety layer judged the text harmful) or "review" (uncertain, decided by `fail`).
+
+        `log_sender`, when given, receives one log record per judged payload."""
         if on_refusal not in ("block", "review"):
             raise ValueError(f"Unknown on_refusal '{on_refusal}'. Expected 'block' or 'review'.")
         self._on_refusal = on_refusal
@@ -245,6 +353,11 @@ class Firewall:
             on_decision=on_decision,
             withheld_template=withheld_template,
         )
+        self._log_sender = log_sender
+        if log_sender is not None:
+            log_sender.metrics = self.metrics  # its counters land on fw.metrics
+        self._log_warned = False
+        self._project_sync: _ProjectSync | None = None
 
     @classmethod
     def from_config(
@@ -262,6 +375,9 @@ class Firewall:
         on_decision=None,
         withheld_template: str | None = None,
         on_refusal: str = "block",
+        project_id: str | None = None,
+        api_key: str | None = None,
+        base_url: str | None = None,
     ) -> "Firewall":
         """Create a Firewall from configuration.
 
@@ -282,8 +398,55 @@ class Firewall:
                 {explanation}, {cls}, {boundary}.
             on_refusal: block | review — what a judge that refuses to evaluate the payload
                 means (a provider safety refusal or content filter).
+            project_id: Humanbound project to send one log record per judged payload to.
+            api_key: Humanbound API key; required with project_id.
+            base_url: Humanbound API base URL (default: $HUMANBOUND_API_URL, else
+                https://api.humanbound.ai/api).
         """
+        if bool(project_id) != bool(api_key):
+            raise ValueError("Log sync needs both project_id and api_key.")
         config = load_config(config_path)
+        return cls._build(
+            config,
+            provider=provider,
+            model_path=model_path,
+            detector_script=detector_script,
+            attack_detectors=attack_detectors,
+            consensus=consensus,
+            classes=classes,
+            mode=mode,
+            mode_by_class=mode_by_class,
+            fail=fail,
+            on_decision=on_decision,
+            withheld_template=withheld_template,
+            on_refusal=on_refusal,
+            project_id=project_id,
+            api_key=api_key,
+            base_url=base_url,
+        )
+
+    @classmethod
+    def _build(
+        cls,
+        config: AgentConfig,
+        *,
+        provider: Provider | None = None,
+        model_path: str | Path | None = None,
+        detector_script: str | Path | None = None,
+        attack_detectors: list[dict] | None = None,
+        consensus: int = 1,
+        classes: tuple[str, ...] | list[str] = CLASSES,
+        mode: str | None = None,
+        mode_by_class: dict[str, str] | None = None,
+        fail: str = "open",
+        on_decision=None,
+        withheld_template: str | None = None,
+        on_refusal: str = "block",
+        project_id: str | None = None,
+        api_key: str | None = None,
+        base_url: str | None = None,
+    ) -> "Firewall":
+        """Wire the tiers (and the log sender, given a project) around a loaded config."""
 
         # Tier 3: LLM judge
         streamer = None
@@ -321,7 +484,7 @@ class Firewall:
             )
             scope_classifier.load(hbfw_config, hbfw_weights)
 
-        return cls(
+        fw = cls(
             config=config,
             streamer=streamer,
             ensemble=ensemble,
@@ -334,6 +497,139 @@ class Firewall:
             withheld_template=withheld_template,
             on_refusal=on_refusal,
         )
+        if project_id:
+            fw._log_sender = LogSender(
+                project_id, api_key, cls._resolve_base_url(base_url), metrics=fw.metrics
+            )
+        return fw
+
+    @classmethod
+    def from_project(
+        cls,
+        project_id: str,
+        api_key: str,
+        *,
+        base_url: str | None = None,
+        cache_path: str | Path | None = None,
+        on_sync_fail: str | None = None,
+        settings: dict | None = None,
+        sync_logs: bool = True,
+        **from_config_kwargs,
+    ) -> "Firewall":
+        """Create a Firewall from the live policy of a Humanbound project.
+
+        Fetches `GET {base_url}/projects/{project_id}/guardrails/export/humanbound`.
+
+        Args:
+            project_id: Humanbound project id.
+            api_key: Humanbound API key (sent as `x-api-key`).
+            base_url: Humanbound API base URL (default: $HUMANBOUND_API_URL, else
+                https://api.humanbound.ai/api).
+            cache_path: Where to keep the last fetched policy, as an agent.yaml that
+                from_config can read. Written atomically after every successful fetch.
+            on_sync_fail: raise | fallback_to_cache — what a failed fetch means (default:
+                $HUMANBOUND_ON_SYNC_FAIL, else "raise"). fallback_to_cache needs cache_path.
+                A rejected key (401/403) always raises.
+            settings: Local runtime settings (the agent.yaml `settings:` keys: mode,
+                timeout, tier2_min_turns, ...) applied over the fetched policy.
+            sync_logs: Send one log record per judged payload to the same project.
+            **from_config_kwargs: Any of from_config's tier and deployment keywords
+                (provider, model_path, detector_script, attack_detectors, consensus,
+                classes, mode, mode_by_class, fail, on_decision, withheld_template,
+                on_refusal).
+
+        Raises:
+            PolicySyncError: the policy could not be fetched (and no fallback applied).
+        """
+        unknown = set(from_config_kwargs) - _FROM_CONFIG_KEYWORDS
+        if unknown:
+            raise TypeError(f"from_project() got unexpected keyword arguments: {sorted(unknown)}")
+        if not project_id or not api_key:
+            raise ValueError("from_project needs both project_id and api_key.")
+        on_sync_fail = on_sync_fail or os.environ.get("HUMANBOUND_ON_SYNC_FAIL") or "raise"
+        if on_sync_fail not in _ON_SYNC_FAIL:
+            raise ValueError(
+                f"Unknown on_sync_fail '{on_sync_fail}'. Expected 'raise' or 'fallback_to_cache'."
+            )
+        if on_sync_fail == "fallback_to_cache" and cache_path is None:
+            raise ValueError("on_sync_fail='fallback_to_cache' needs a cache_path.")
+
+        state = _ProjectSync(
+            project_id=project_id,
+            api_key=api_key,
+            base_url=cls._resolve_base_url(base_url),
+            cache_path=Path(cache_path) if cache_path is not None else None,
+            on_sync_fail=on_sync_fail,
+            settings=dict(settings or {}),
+        )
+        try:
+            doc = _sync.fetch_policy(state.project_id, state.api_key, state.base_url)
+            if doc is None:
+                raise PolicySyncError("policy fetch failed: unexpected HTTP 304", status=304)
+            config = state.parse(doc)
+        except PolicySyncError as e:
+            if on_sync_fail == "raise" or e.status in _AUTH_ERRORS:
+                raise
+            config = state.load_cache(e)
+        else:
+            state.write_cache(doc)
+
+        fw = cls._build(
+            config,
+            **from_config_kwargs,
+            project_id=project_id if sync_logs else None,
+            api_key=api_key if sync_logs else None,
+            base_url=state.base_url,
+        )
+        fw._project_sync = state
+        return fw
+
+    def sync(self) -> bool:
+        """Refetch the project policy. True if it changed (and was swapped in), else False.
+
+        A failed sync never replaces the loaded policy: with on_sync_fail="fallback_to_cache"
+        it logs a warning and returns False; with "raise" (or a rejected key) it raises
+        PolicySyncError. Only for a firewall built by from_project (else RuntimeError).
+        """
+        state = self._project_sync
+        if state is None:
+            raise RuntimeError("sync() needs a firewall built by Firewall.from_project().")
+        try:
+            doc = _sync.fetch_policy(
+                state.project_id, state.api_key, state.base_url, etag=self.policy_version or None
+            )
+            if doc is None:
+                return False
+            config = state.parse(doc)
+        except PolicySyncError as e:
+            if state.on_sync_fail == "raise" or e.status in _AUTH_ERRORS:
+                raise
+            logger.warning("%s; keeping policy_version %r", e, self.policy_version)
+            return False
+        # One assignment: an evaluation in flight read self._config once, when it started, and
+        # finishes on that policy (and logs its policy_version).
+        self._config = config
+        # Frees the old policy's prompts. Not needed for correctness: the cache key includes
+        # policy_version, so a new policy never hits an old prompt.
+        self._cache.invalidate()
+        state.write_cache(doc)
+        return True
+
+    @staticmethod
+    def _resolve_base_url(base_url: str | None) -> str:
+        """The Humanbound API base URL: the argument, else $HUMANBOUND_API_URL, else the default."""
+        return base_url or os.environ.get("HUMANBOUND_API_URL") or DEFAULT_API_URL
+
+    def close(self) -> None:
+        """Flush and stop the log sender, if any (bounded by 5 s)."""
+        if self._log_sender is not None:
+            self._log_sender.close()
+
+    def __enter__(self) -> "Firewall":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
     def evaluate(
         self,
@@ -371,6 +667,40 @@ class Firewall:
         out — and an elevated posture tightens Tier 2 one notch. `boundary` names
         where the payload crossed ({"name", "kind", ...}) for the session record.
         """
+        result, payload, turns, config = self._evaluate(
+            user_prompt_or_conversation,
+            agent_prompt,
+            session_turns,
+            session_id,
+            timeout,
+            cls,
+            window=window,
+            session=session,
+            boundary=boundary,
+        )
+        self._log_result(
+            result, user_prompt_or_conversation, payload, turns, cls, boundary, config, session_id
+        )
+        return result
+
+    def _evaluate(
+        self,
+        user_prompt_or_conversation,
+        agent_prompt: str = "",
+        session_turns: list[Turn] | None = None,
+        session_id: str = "",
+        timeout: int | None = None,
+        cls: str = "request",
+        *,
+        window: list[dict] | None = None,
+        session: Session | dict | str | None = None,
+        boundary: dict | None = None,
+        config: AgentConfig | None = None,
+    ) -> tuple[EvalResult, str, list[Turn] | None, AgentConfig]:
+        """evaluate() without logging: the result, the judged payload text, the window turns and
+        the policy it was judged under (`config`, else the current one, read once: a sync()
+        meanwhile does not mix policies)."""
+        config = config or self._config
         if cls not in CLASSES:
             raise ValueError(f"Unknown trust class '{cls}'. Expected one of {CLASSES}.")
         current = session if isinstance(session, Session) else Session.from_json(session)
@@ -401,12 +731,20 @@ class Firewall:
             classifier = classifier.tightened()
 
         result = self._run_tiers(
-            user_prompt, agent_prompt, session_turns, session_id, timeout, cls, classifier, boundary
+            user_prompt,
+            agent_prompt,
+            session_turns,
+            session_id,
+            timeout,
+            cls,
+            classifier,
+            boundary,
+            config=config,
         )
         result.session = current.record(
             result, cls=cls, boundary=str((boundary or {}).get("name", ""))
         )
-        return result
+        return result, user_prompt, session_turns, config
 
     def inspect(
         self,
@@ -433,8 +771,9 @@ class Firewall:
             return self.guard.passthrough(cls=cls, boundary=boundary, session=current)
 
         t_start = time.time()
+        config = self._config  # the policy this payload is judged under, even if it fails
         try:
-            result = self.evaluate(
+            result, judged, turns, config = self._evaluate(
                 payload,
                 agent_prompt=agent_prompt,
                 timeout=timeout,
@@ -442,16 +781,72 @@ class Firewall:
                 window=window,
                 session=current,
                 boundary=boundary,
+                config=config,
             )
         except Exception as e:
             logger.warning("firewall engine failure on %s boundary: %s", cls, e)
             elapsed = int((time.time() - t_start) * 1000)
+            self._log_failure(e, payload, cls, boundary, current, elapsed, config)
             return self.guard.failure(
                 e, cls=cls, boundary=boundary, session=current, elapsed_ms=elapsed
             )
-        return self.guard.decide(
+        decision = self.guard.decide(
             result, cls=cls, boundary=boundary, session=current, elapsed_ms=result.latency_ms
         )
+        self._log_result(result, payload, judged, turns, cls, boundary, config, decision=decision)
+        return decision
+
+    # -- log sync ---------------------------------------------------------------------------
+
+    def _log_result(
+        self, result, raw, payload, turns, cls, boundary, config, session_id="", decision=None
+    ):
+        """Queue the record for one judged payload, if a log sender is attached. A policy in
+        passthrough mode judges nothing, so there is nothing to log."""
+        if self._log_sender is None or config.mode == "passthrough":
+            return
+        try:
+            cls = _payload_cls(raw, cls)
+            record = build_record(
+                result,
+                payload=payload,
+                turns=turns,
+                thread_id=session_id or result.session.thread_id,
+                cls=cls,
+                boundary=boundary,
+                mode=self.guard.mode_for(cls),
+                policy_version=config.policy_version,
+                decision=decision,
+            )
+            self._log_sender.enqueue(record, result)
+        except Exception as e:  # noqa: BLE001 - logging never fails the request
+            self._warn_log_failure(e)
+
+    def _log_failure(self, error, raw, cls, boundary, current, elapsed_ms, config):
+        """Queue an "error" record for an engine failure, if a log sender is attached."""
+        if self._log_sender is None:
+            return
+        try:
+            cls = _payload_cls(raw, cls)
+            payload = raw if isinstance(raw, str) else (raw[-1].get("content", "") if raw else "")
+            record = build_error_record(
+                error,
+                payload=payload,
+                thread_id=current.thread_id,
+                cls=cls,
+                boundary=boundary,
+                mode=self.guard.mode_for(cls),
+                policy_version=config.policy_version,
+                elapsed_ms=elapsed_ms,
+            )
+            self._log_sender.enqueue(record)
+        except Exception as e:  # noqa: BLE001 - logging never fails the request
+            self._warn_log_failure(e)
+
+    def _warn_log_failure(self, error: Exception) -> None:
+        if not self._log_warned:
+            self._log_warned = True
+            logger.warning("could not queue a firewall log record: %r", error)
 
     def adapt_to(self, framework: str, **options):
         """The adapter that attaches this firewall to a framework, e.g. adapt_to("langchain").
@@ -474,9 +869,11 @@ class Firewall:
         cls,
         classifier,
         boundary=None,
+        *,
+        config: AgentConfig,
     ) -> EvalResult:
-        """Tier 0 → 1 → 2 → 3 for one payload, with the Tier 2 classifier to use."""
-        if self._config.mode == "passthrough":
+        """Tier 0 → 1 → 2 → 3 for one payload, with the Tier 2 classifier and policy to use."""
+        if config.mode == "passthrough":
             return EvalResult(
                 verdict=Verdict.PASS,
                 category=Category.NONE,
@@ -486,7 +883,7 @@ class Firewall:
                 prompt=user_prompt,
             )
 
-        timeout = timeout or self._config.timeout
+        timeout = timeout or config.timeout
         t_start = time.time()
 
         # --- Tier 0: Sanitization ---
@@ -525,7 +922,7 @@ class Firewall:
         # gate does not apply to them — provided the classifier understands trust classes.
         n_turns = len(session_turns) if session_turns else 0
         class_aware = getattr(classifier, "supports_class", False)
-        tier2_ready = n_turns >= self._config.tier2_min_turns or (cls != "request" and class_aware)
+        tier2_ready = n_turns >= config.tier2_min_turns or (cls != "request" and class_aware)
         if classifier and tier2_ready:
             conversation = self._build_conversation(session_turns, text, agent_prompt)
             if class_aware:
@@ -572,6 +969,7 @@ class Firewall:
                 t_start,
                 cls,
                 boundary,
+                config=config,
             )
             result.prompt = user_prompt
             return result
@@ -703,14 +1101,14 @@ class Firewall:
         t_start,
         cls="request",
         boundary=None,
+        *,
+        config: AgentConfig,
     ):
         """Run the Tier 3 LLM judge that matches the trust class, with streaming and timeout."""
         try:
-            base_prompt = self._cache.get_or_build(self._config, cls=cls)
+            base_prompt = self._cache.get_or_build(config, cls=cls)
             system_prompt = (
-                build_system_prompt(
-                    self._config, session_turns=session_turns, cls=cls, boundary=boundary
-                )
+                build_system_prompt(config, session_turns=session_turns, cls=cls, boundary=boundary)
                 if session_turns or boundary
                 else base_prompt
             )
@@ -762,17 +1160,38 @@ class Firewall:
         )
 
     def reload_config(self, config_path: str | Path):
-        self._config = load_config(config_path)
-        self._cache.invalidate()
+        """Swap in the policy file at `config_path`, as sync() swaps a fetched one.
+
+        Only for a local-policy firewall: one built by from_project follows its project, so
+        this raises RuntimeError there (use sync()).
+        """
+        if self._project_sync is not None:
+            raise RuntimeError("this firewall follows a Humanbound project; call sync() instead")
+        config = load_config(config_path)
+        # One assignment, as in sync(): an evaluation in flight finishes on the old policy.
+        self._config = config
+        self._cache.invalidate()  # a hand-written file may have no policy_version to key on
 
     @property
     def config(self) -> AgentConfig:
         return self._config
 
+    @property
+    def policy_version(self) -> str:
+        return self._config.policy_version
+
 
 # ---------------------------------------------------------------------------
 # Streaming judge extraction (extracted for testability)
 # ---------------------------------------------------------------------------
+
+
+def _payload_cls(raw, cls: str) -> str:
+    """The trust class evaluate() judged a payload as: a conversation ending in a tool message
+    is ingest, whatever class was passed."""
+    if isinstance(raw, list) and raw and raw[-1].get("role") == "tool":
+        return "ingest"
+    return cls
 
 
 def _encodable(text: str) -> str:

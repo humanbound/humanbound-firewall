@@ -7,6 +7,7 @@ facts only — never from content, never from the streamed explanation."""
 
 import hashlib
 import json
+from dataclasses import replace
 
 from humanbound_firewall.models import Category, EvalResult, Verdict
 from humanbound_firewall.session import Session
@@ -118,8 +119,8 @@ def test_from_json_of_nothing_is_a_new_session_which_is_empty_and_normal():
     assert s.posture == "normal"
     assert s.run == 0 and s.pinned_request == ""
     assert s.counts["evaluations"] == 0 and s.counts["blocks"] == 0
-    assert Session.from_json(None) == s
-    assert Session.from_json({}) == s
+    assert replace(Session.from_json(None), thread_id=s.thread_id) == s
+    assert replace(Session.from_json({}), thread_id=s.thread_id) == s
 
 
 def test_the_token_is_small():
@@ -160,10 +161,43 @@ def test_merge_is_idempotent_and_ignores_nothing():
     s = Session.new().record(_blocked(), cls="ingest")
     assert Session.merge(s, s) == s
     assert Session.merge(None, s) == s and Session.merge(s, None) == s
-    assert Session.merge(None, None) == Session.new()
+    assert isinstance(Session.merge(None, None), Session)
 
 
 def test_merge_accepts_tokens_and_returns_a_session():
     a = Session.new().record(_blocked(), cls="ingest")
     m = Session.merge(a.to_json(), Session.new().to_json())
     assert isinstance(m, Session) and m.counts["blocks"] == 1
+
+
+def test_new_session_has_thread_id():
+    s = Session.new()
+    assert len(s.thread_id) == 32 and s.thread_id != Session.new().thread_id
+
+
+def test_thread_id_round_trips():
+    s = Session.new()
+    assert Session.from_json(s.to_json()).thread_id == s.thread_id
+
+
+def test_thread_id_kept_by_operations():
+    s = Session.new()
+    assert s.record(_blocked(), cls="ingest").thread_id == s.thread_id
+    assert s.start_run("hi").thread_id == s.thread_id
+
+
+def test_old_token_gets_id_once():
+    s = Session.from_json({"run": 1})
+    assert len(s.thread_id) == 32
+    assert Session.from_json(s.to_json()).thread_id == s.thread_id
+
+
+def test_merge_keeps_left_thread_id():
+    a, b = Session.new(), Session.new().record(_blocked(), cls="ingest")
+    assert Session.merge(a, b).thread_id == a.thread_id
+
+
+def test_new_sessions_not_equal_but_round_trip_equal():
+    s = Session.new()
+    assert s != Session.new()
+    assert Session.from_json(s.to_json()) == s

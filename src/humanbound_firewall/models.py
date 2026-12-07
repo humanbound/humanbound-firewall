@@ -108,6 +108,7 @@ class AgentConfig:
 
     name: str = ""
     version: str = "1.0"
+    policy_version: str = ""  # content hash from the policy's _meta; "" when absent
 
     # Scope
     business_scope: str = ""

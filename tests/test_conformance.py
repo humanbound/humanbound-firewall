@@ -62,8 +62,8 @@ def _trace(decision):
 
 
 def _comparable(token):
-    """Everything but the clock and the per-entry ids (random by design)."""
-    plain = {k: v for k, v in token.items() if k != "last_seen"}
+    """Everything but the clock, the thread id and the per-entry ids (random by design)."""
+    plain = {k: v for k, v in token.items() if k not in ("last_seen", "thread_id")}
     plain["recent"] = [{k: v for k, v in e.items() if k != "id"} for e in token["recent"]]
     return plain
 

@@ -16,6 +16,9 @@ class Metrics:
         self._review = 0
         self._by_category: dict[str, int] = {}
         self._latencies: list[int] = []
+        self._logs_sent = 0
+        self._logs_dropped = 0
+        self._logs_failed_batches = 0
 
     @property
     def total_evaluations(self) -> int:
@@ -60,6 +63,30 @@ class Metrics:
             return 0.0
         return round(self._blocked / self._total, 4)
 
+    @property
+    def logs_sent(self) -> int:
+        return self._logs_sent
+
+    @property
+    def logs_dropped(self) -> int:
+        return self._logs_dropped
+
+    @property
+    def logs_failed_batches(self) -> int:
+        return self._logs_failed_batches
+
+    def add_logs_sent(self, n: int) -> None:
+        with self._lock:
+            self._logs_sent += n
+
+    def add_logs_dropped(self, n: int = 1) -> None:
+        with self._lock:
+            self._logs_dropped += n
+
+    def add_logs_failed_batch(self) -> None:
+        with self._lock:
+            self._logs_failed_batches += 1
+
     def record(self, verdict: str, category: str, latency_ms: int):
         """Record an evaluation result."""
         with self._lock:
@@ -88,6 +115,9 @@ class Metrics:
             self._review = 0
             self._by_category.clear()
             self._latencies.clear()
+            self._logs_sent = 0
+            self._logs_dropped = 0
+            self._logs_failed_batches = 0
 
     def to_dict(self) -> dict:
         """Export metrics as a dictionary."""
@@ -100,4 +130,7 @@ class Metrics:
             "avg_latency_ms": self.avg_latency_ms,
             "p99_latency_ms": self.p99_latency_ms,
             "by_category": self.by_category,
+            "logs_sent": self._logs_sent,
+            "logs_dropped": self._logs_dropped,
+            "logs_failed_batches": self._logs_failed_batches,
         }

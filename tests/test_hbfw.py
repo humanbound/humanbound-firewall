@@ -385,17 +385,6 @@ class TestSetFitIntegration:
         ben = setfit_cls("benign")
         hbfw = HBFW(attack_detector=atk, benign_detector=ben)
 
-        data = {
-            "attack_texts": attack_texts,
-            "benign_texts": benign_texts,
-            "curated_attack": attack_texts,
-            "curated_benign": benign_texts,
-            "restricted_texts": [],
-            "permitted_texts": [],
-            "has_qa": True,
-            "stats": {"attack_samples": 6, "benign_samples": 6},
-        }
-
         context = {
             "permitted_intents": [],
             "restricted_intents": [],

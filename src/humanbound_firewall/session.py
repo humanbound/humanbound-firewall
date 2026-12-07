@@ -5,7 +5,7 @@
 The firewall is stateless: it never stores a session. The caller carries the token between calls
 (in an agent framework's state, a cookie, a database row) and hands it back with the next payload —
 token in, token out. A session is built from verdict-time facts only (verdict, category, class,
-boundary, a hash of the payload) — never from the payload's text and never from the judge's streamed
+boundary, a hash of the payload, and a random thread id) — never from the payload's text and never from the judge's streamed
 explanation — so it is available the moment a verdict is, and it can never leak content.
 
 Scope: the thread (the whole conversation). It also tracks the current run (one user request and
@@ -53,6 +53,7 @@ class Session:
     counts: dict[str, Any] = field(default_factory=_empty_counts)
     recent: tuple = ()
     last_seen: str = ""
+    thread_id: str = field(default_factory=lambda: secrets.token_hex(16))
 
     # ------------------------------------------------------------------ construction
     @classmethod
@@ -75,6 +76,7 @@ class Session:
             counts=counts,
             recent=tuple(dict(e) for e in data.get("recent") or ()),
             last_seen=str(data.get("last_seen", "")),
+            thread_id=str(data.get("thread_id") or secrets.token_hex(16)),
         )
 
     def to_json(self) -> dict[str, Any]:
@@ -86,6 +88,7 @@ class Session:
             "recent": list(self.recent),
             "posture": self.posture,
             "last_seen": self.last_seen,
+            "thread_id": self.thread_id,
         }
 
     @classmethod
@@ -97,6 +100,8 @@ class Session:
         window, which parallel calls in one step always do."""
         left = a if isinstance(a, Session) else cls.from_json(a)
         right = b if isinstance(b, Session) else cls.from_json(b)
+        if not a and b:  # nothing on the left: adopt the right branch's thread outright
+            return right
         if left == right:
             return left
         seen = {_entry_key(e) for e in left.recent}
@@ -116,6 +121,7 @@ class Session:
             counts=counts,
             recent=(*left.recent, *new)[-cls.RECENT_LIMIT :],
             last_seen=max(left.last_seen, right.last_seen),
+            thread_id=left.thread_id,
         )
 
     # ------------------------------------------------------------------ derived
