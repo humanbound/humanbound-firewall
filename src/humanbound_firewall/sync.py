@@ -78,20 +78,23 @@ def _snapshot(boundary: dict | None) -> Any:
     return _clean(json.loads(json.dumps(boundary, default=str, allow_nan=False)))
 
 
-def _conversation(turns: list[Turn] | None, payload: Any) -> list[dict[str, str]]:
-    """The window turns and the judged turn, as API turns. A turn with no user text, no
-    assistant text and no document is left out: the API rejects it (and the batch with it).
-    A tool turn that carries only a document is kept."""
+def _conversation(turns: list[Turn] | None, payload: Any, cls: str) -> list[dict[str, str]]:
+    """The window turns and the judged turn, as API turns. Content that did not come from the
+    user (a tool's output, a page: anything judged as ingest or recall) goes in the turn's
+    `ingest`, whatever its channel; the user's own words go in `u`. A turn with no user text, no
+    assistant text and nothing ingested is left out: the API rejects it (and the batch with it).
+    A tool turn that carries only what it ingested is kept."""
     out: list[dict[str, str]] = []
     for t in turns or []:
         item = {"u": _text(t.user), "a": _text(t.assistant)}
-        document = _text(t.tool)
-        if document:
-            item["document"] = document
-        if item["u"] or item["a"] or document:
+        ingest = _text(t.tool)
+        if ingest:
+            item["ingest"] = ingest
+        if item["u"] or item["a"] or ingest:
             out.append(item)
-    if _text(payload):
-        out.append({"u": _text(payload), "a": ""})
+    text = _text(payload)
+    if text:
+        out.append({"u": text, "a": ""} if cls == "request" else {"u": "", "a": "", "ingest": text})
     return out
 
 
@@ -159,7 +162,7 @@ def build_record(
         meta["mode"] = decision.mode_applied
     return {
         "thread_id": _thread_id(thread_id),
-        "conversation": _conversation(turns, payload),
+        "conversation": _conversation(turns, payload, cls),
         "prompt": _prompt(payload),
         "result": "pass" if passed else "fail",
         # The API rejects a fail with an empty category (for the whole batch).
@@ -190,7 +193,7 @@ def build_error_record(
     meta["mode"] = mode
     return {
         "thread_id": _thread_id(thread_id),
-        "conversation": _conversation(None, payload),
+        "conversation": _conversation(None, payload, cls),
         "prompt": _prompt(payload),
         "result": "error",
         "fail_category": "",
