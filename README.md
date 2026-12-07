@@ -193,7 +193,89 @@ settings:
 
 `few_shots` entries — attack examples learned from your findings — carry the
 class they were learned on (`class: request | ingest`; the recall judge takes
-none). Exporting them from the Humanbound CLI is not available yet.
+none). A Humanbound project exports them with the rest of the policy, from
+`GET /projects/{id}/guardrails/export/humanbound` (see below): the attacks that
+worked in its red-team runs, each as `class: request`.
+
+## Connecting to a Humanbound project
+
+`Firewall.from_project` loads the live policy of a Humanbound project instead of
+a local `agent.yaml`, and sends the verdicts back to the same project:
+
+```python
+from humanbound_firewall import Firewall
+
+firewall = Firewall.from_project(
+    project_id,  # the project's id (a UUID), from its settings on the platform
+    api_key,  # the project API key, sent as x-api-key
+    cache_path="agent.yaml",  # the last fetched policy, kept for fallback
+    on_sync_fail="fallback_to_cache",
+    provider=provider,  # any from_config keyword: classes, mode, fail, on_decision, ...
+)
+
+changed = firewall.sync()  # refetch; True if a new policy was swapped in
+```
+
+`sync()` sends the loaded `policy_version` as `If-None-Match`: it returns `True`
+when a new policy was swapped in, and `False` on a 304 or on a failure handled
+by the fallback. Call it from a timer or a deploy hook; in-flight evaluations
+finish on the old policy.
+
+`on_sync_fail` decides what a failed fetch means, at start-up and on `sync()`:
+`raise` (the default) raises `PolicySyncError`; `fallback_to_cache` logs a
+warning and keeps going on the policy in `cache_path` (at start-up) or on the
+loaded policy (on `sync()`), and needs `cache_path`. A body of the wrong shape
+is a failure too. A rejected key (401/403) always raises. `settings={...}`
+applies local runtime settings (`mode`, `timeout`, ...) over the fetched policy.
+`reload_config()` is for local-file firewalls; on this one it raises, so call `sync()`.
+
+| setting | argument | env var | default |
+|---|---|---|---|
+| API base URL | `base_url` | `HUMANBOUND_API_URL` | `https://api.humanbound.ai/api` |
+| failure policy | `on_sync_fail` | `HUMANBOUND_ON_SYNC_FAIL` | `raise` |
+
+The argument wins over the env var. `on_sync_fail` is never read from the yaml.
+
+### Logs
+
+`from_project` sends one log per judged payload to the project, and an `error` log
+when the engine fails (`sync_logs=False` turns that off). A local policy can do the same:
+
+```python
+firewall = Firewall.from_config("agent.yaml", project_id=project_id, api_key=api_key)
+
+with firewall:  # close() flushes the queue, bounded by 5 s
+    ...
+```
+
+Logs are batched and sent from a background thread; the sender never blocks or
+raises into your agent, retries with backoff, then drops, and warns once per
+cause. A rejected key (401/403) stops log sync for the process; a project out of
+credits (402; each log uses project credits) drops the batch. `firewall.metrics`
+counts `logs_sent`, `logs_dropped` and `logs_failed_batches`. Each log carries the **full payload text**, the **conversation window**
+the judges saw, and the **verdict** (result, category, tier, confidence,
+explanation, class, boundary, `policy_version`). Do not enable it where that
+text may not leave your environment.
+
+Logs group into conversations by the session's `thread_id`. Carry the session
+token (`Session.to_json()` / `Session.from_json()`, as in the manual tier above)
+from turn to turn, or pass `session_id=` to `evaluate()`. Without either, every
+payload starts a new conversation. A session id longer than 50 characters is sent
+as a stable 32-character digest (the platform's limit), so its turns still group.
+
+### In CI
+
+The same endpoint serves a policy file for a pipeline. Fail the build when the
+committed policy has drifted from the project's:
+
+```bash
+curl -fsS -H "x-api-key: $KEY" \
+  "${HUMANBOUND_API_URL:-https://api.humanbound.ai/api}/projects/$PROJECT_ID/guardrails/export/humanbound" \
+  -o live.yaml
+python -c 'import sys, yaml
+v = [(yaml.safe_load(open(f)).get("_meta") or {}).get("policy_version") for f in sys.argv[1:]]
+sys.exit(f"policy drifted: committed {v[0]}, live {v[1]}" if v[0] != v[1] else 0)' agent.yaml live.yaml
+```
 
 ## How It Works
 

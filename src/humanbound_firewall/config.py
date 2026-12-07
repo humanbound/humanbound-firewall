@@ -25,8 +25,16 @@ def load_config(path: str | Path) -> AgentConfig:
     with open(path, encoding="utf-8") as f:
         data = yaml.safe_load(f)
 
+    return config_from_dict(data, source=str(path), _stacklevel=3)
+
+
+def config_from_dict(data: dict, source: str = "<dict>", _stacklevel: int = 2) -> AgentConfig:
+    """Build an AgentConfig from an already-parsed policy mapping.
+
+    `source` names where the data came from, for error and warning messages.
+    """
     if not isinstance(data, dict):
-        raise ValueError(f"Invalid config format in {path}")
+        raise ValueError(f"Invalid config format in {source}")
 
     scope = data.get("scope", {})
     intents = data.get("intents", {})
@@ -34,12 +42,13 @@ def load_config(path: str | Path) -> AgentConfig:
     for key in _UNUSED_SETTINGS:
         if key in settings:
             warnings.warn(
-                f"settings.{key} in {path} has no effect and will be removed in 0.4.",
+                f"settings.{key} in {source} has no effect and will be removed in 0.4.",
                 DeprecationWarning,
-                stacklevel=2,
+                stacklevel=_stacklevel,
             )
     capabilities = _capabilities(data.get("capabilities"))
     tool_classes, tool_expects = _tools(data.get("tools"))
+    meta = data.get("_meta") or {}
 
     return AgentConfig(
         name=data.get("name", ""),
@@ -57,6 +66,7 @@ def load_config(path: str | Path) -> AgentConfig:
         capabilities=capabilities,
         tool_classes=tool_classes,
         tool_expects=tool_expects,
+        policy_version=str(meta.get("policy_version") or ""),
     )
 
 

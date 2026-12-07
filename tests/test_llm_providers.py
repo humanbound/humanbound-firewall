@@ -464,7 +464,7 @@ def test_gemini_streamer_happy_path(monkeypatch):
 
     from humanbound_firewall.llm.gemini import LLMStreamer
 
-    streamer = LLMStreamer(_provider(ProviderName.GEMINI, model="gemini-pro"))
+    LLMStreamer(_provider(ProviderName.GEMINI, model="gemini-pro"))  # configures the client
     fake.configure.assert_called_once_with(api_key="sk-test")
     fake.GenerativeModel.assert_called_once_with("gemini-pro")
 

@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-07
+
+Connects the firewall to the Humanbound platform: the policy comes from your project, and every
+decision goes back to it as a log. Needs the platform release that serves the project-key policy
+export and firewall log ingest; a local `agent.yaml` works as before.
+
+### Added
+- **Connect the firewall to a Humanbound project.** `Firewall.from_project(project_id, api_key)`
+  loads the project's live policy from `GET /projects/{id}/guardrails/export/humanbound`, and
+  `sync()` refetches it (`If-None-Match` on `policy_version`; `True` when a new policy was swapped
+  in). `on_sync_fail` (`raise`, the default, or `fallback_to_cache`, which needs `cache_path`; also
+  `HUMANBOUND_ON_SYNC_FAIL`) decides what a failed fetch means; a rejected key always raises.
+  `HUMANBOUND_API_URL` overrides the default base URL `https://api.humanbound.ai/api`.
+- **Log sync.** With `from_project`, or `from_config(..., project_id=, api_key=)`, every judged
+  payload is sent to the project as a log record (payload text, conversation window, verdict) by a
+  background sender with batching, retry and a bounded flush on `close()`. It never raises into
+  the caller. Logs group into conversations by the session's `thread_id`. An engine failure in
+  `inspect()` is sent as an `error` log, so outages show in the project. `fw.metrics` counts
+  `logs_sent`, `logs_dropped` and `logs_failed_batches`. A session id over 50 characters is sent
+  as a stable 32-character digest (the platform's limit), so its turns still group.
+
 ### Fixed
 - **Concurrent first judge calls no longer fail on a rejected parameter.** When several calls
   to an OpenAI or Azure OpenAI model were in flight before any had learned that the model

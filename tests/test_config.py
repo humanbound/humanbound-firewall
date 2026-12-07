@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from humanbound_firewall.config import load_config
+from humanbound_firewall.config import config_from_dict, load_config
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -66,3 +66,42 @@ def test_an_explicit_timeout_still_wins(tmp_path):
     cfg = tmp_path / "agent.yaml"
     cfg.write_text("scope:\n  business: testing\nsettings:\n  timeout: 8\n")
     assert load_config(cfg).timeout == 8
+
+
+class TestConfigFromDict:
+    def test_config_from_dict_matches_load_config(self):
+        import yaml
+
+        path = FIXTURES / "agent.yaml"
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        assert config_from_dict(data) == load_config(path)
+
+    def test_policy_version_read_from_meta(self, tmp_path):
+        p = tmp_path / "a.yaml"
+        p.write_text("name: X\n_meta: {policy_version: abc123def456}\n")
+        assert load_config(p).policy_version == "abc123def456"
+
+    def test_policy_version_empty_when_no_meta(self):
+        assert config_from_dict({"name": "X"}).policy_version == ""
+
+    def test_config_from_dict_rejects_non_dict(self):
+        with pytest.raises(ValueError, match="my-source"):
+            config_from_dict(["nope"], source="my-source")
+
+    def test_firewall_exposes_policy_version(self):
+        from humanbound_firewall.firewall import Firewall
+
+        cfg = config_from_dict({"name": "X", "_meta": {"policy_version": "v1"}})
+        assert Firewall(cfg, lambda *a, **k: iter(())).policy_version == "v1"
+
+    def test_deprecation_warning_points_at_caller_from_load_config(self, tmp_path):
+        p = tmp_path / "a.yaml"
+        p.write_text("name: X\nsettings: {temperature: 0.1}\n")
+        with pytest.warns(DeprecationWarning, match="temperature") as w:
+            load_config(p)
+        assert w[0].filename == __file__
+
+    def test_deprecation_warning_points_at_caller_from_config_from_dict(self):
+        with pytest.warns(DeprecationWarning, match="temperature") as w:
+            config_from_dict({"settings": {"temperature": 0.1}})
+        assert w[0].filename == __file__

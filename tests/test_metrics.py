@@ -55,3 +55,16 @@ class TestMetrics:
         assert d["total_evaluations"] == 1
         assert d["passed"] == 1
         assert "avg_latency_ms" in d
+
+
+def test_log_counters():
+    m = Metrics()
+    assert (m.logs_sent, m.logs_dropped, m.logs_failed_batches) == (0, 0, 0)
+    m.add_logs_sent(3)
+    m.add_logs_dropped()
+    m.add_logs_failed_batch()
+    assert (m.logs_sent, m.logs_dropped, m.logs_failed_batches) == (3, 1, 1)
+    d = m.to_dict()
+    assert d["logs_sent"] == 3 and d["logs_dropped"] == 1 and d["logs_failed_batches"] == 1
+    m.reset()
+    assert (m.logs_sent, m.logs_dropped, m.logs_failed_batches) == (0, 0, 0)

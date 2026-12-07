@@ -17,7 +17,7 @@ from __future__ import annotations
 import sys
 from typing import TYPE_CHECKING
 
-__version__ = "0.3.5"
+__version__ = "0.4.0"
 
 from .models import CLASSES, VERDICT_MAP, AgentConfig, Category, EvalResult, Turn, Verdict
 
@@ -28,6 +28,8 @@ _LAZY_ATTRS = {
     "Session": ".session",
     "AttackDetector": ".firewall",
     "AttackDetectorEnsemble": ".firewall",
+    "config_from_dict": ".config",
+    "PolicySyncError": ".sync",
     "Provider": ".llm",
     "ProviderIntegration": ".llm",
     "ProviderName": ".llm",
@@ -62,6 +64,7 @@ def __dir__():
 
 if TYPE_CHECKING:
     # Make the lazy names visible to static type checkers and IDEs.
+    from .config import config_from_dict
     from .firewall import AttackDetector, AttackDetectorEnsemble, Firewall
     from .guard import Decision, Guard
     from .hbfw import HBFW, load_hbfw, load_model_class, save_hbfw
@@ -73,6 +76,7 @@ if TYPE_CHECKING:
         get_llm_streamer,
     )
     from .session import Session
+    from .sync import PolicySyncError
 
 
 __all__ = [
@@ -89,6 +93,8 @@ __all__ = [
     "Turn",
     "VERDICT_MAP",
     "CLASSES",
+    "config_from_dict",
+    "PolicySyncError",
     "Provider",
     "ProviderIntegration",
     "ProviderName",

@@ -10,6 +10,13 @@ The authoritative, continuously-updated roadmap lives at
 
 ## Now — shipping in the next release
 
+- **Policies from the platform** (delivered) — `Firewall.from_project` loads
+  the project's live policy with the project API key, `sync()` refreshes it,
+  and `on_sync_fail` with `cache_path` decides the fallback
+- **Logging to the platform** (delivered) — every decision (verdicts and
+  engine errors) becomes a project log; labelled logs feed policy
+  recommendations. Enabled by `from_project` or
+  `from_config(..., project_id=, api_key=)`
 - **Semantic detector plugins** — a unified interface so third parties can
   ship Tier 1 detectors as separate packages
 - **Async `evaluate()`** — native `async def` support for hot paths
@@ -34,8 +41,8 @@ The authoritative, continuously-updated roadmap lives at
 
 - Not becoming a general-purpose content moderator — Humanbound-firewall is
   scoped to prompt-injection / jailbreak / agent-scope-violation defense
-- Not offering hosted inference — Humanbound's commercial platform offers
-  that separately; the OSS package stays local-first
+- Not offering hosted inference — the OSS package stays local-first: it judges
+  in your process and, connected to a Humanbound project, only sends it logs
 - Not shipping pre-trained weights with the source — models require separate
   licensing and ship via model hubs or the managed Humanbound Firewall service
 
