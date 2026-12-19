@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Tier 1 no longer leaks threads and memory on Windows.** The detector ensemble started a new
+  thread pool on every call. PyTorch starts helper threads for each new thread that runs a model,
+  and on Windows those stayed behind, so a long-running process kept growing. The ensemble now
+  keeps one pool.
+
 ## [0.4.1] — 2026-12-07
 
 Firewall logs say who wrote each part of the conversation.
