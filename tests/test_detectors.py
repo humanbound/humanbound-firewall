@@ -7,8 +7,13 @@ high-level happy-path suite.
 
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
+import threading
+import time
 import types
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock
 
 import pytest
@@ -21,6 +26,7 @@ from humanbound_firewall import (
     Turn,
     Verdict,
 )
+from humanbound_firewall.firewall import _TIER1_MAX_THREADS
 
 # ────────────────────────────────────────────────────────────────
 # AttackDetector — API-endpoint backend
@@ -194,6 +200,87 @@ def test_ensemble_all_none_returns_not_attack():
     is_attack, max_score = ens.evaluate("test")
     assert is_attack is False
     assert max_score == 0.0
+
+
+# ────────────────────────────────────────────────────────────────
+# AttackDetectorEnsemble — one thread pool for every call
+# ────────────────────────────────────────────────────────────────
+
+
+def _calling_detector(fn) -> AttackDetector:
+    """Build an AttackDetector that runs fn() in its worker thread and then scores 0.1."""
+
+    def score(prompt, conversation=""):
+        fn()
+        return 0.1
+
+    det = AttackDetector({"name": "calling"})
+    det.score = score  # type: ignore[assignment]
+    return det
+
+
+def test_ensemble_reuses_its_threads_across_calls():
+    # A new pool per call leaked PyTorch's helper threads on Windows. Keeping the Thread objects
+    # (not their ids, which the OS hands out again) tells a reused thread from a new one.
+    threads = set()
+    ens = AttackDetectorEnsemble(
+        [_calling_detector(lambda: threads.add(threading.current_thread()))]
+    )
+
+    for _ in range(200):
+        ens.evaluate("test")
+
+    assert len(threads) <= _TIER1_MAX_THREADS
+
+
+def test_ensemble_calls_from_several_threads_run_at_the_same_time():
+    # Each detector waits for the other three, so this only passes if no call queues behind another.
+    together = threading.Barrier(4, timeout=10)
+    ens = AttackDetectorEnsemble([_calling_detector(together.wait)])
+
+    with ThreadPoolExecutor(max_workers=4) as callers:
+        results = list(callers.map(ens.evaluate, ["test"] * 4))
+
+    assert results == [(False, 0.1)] * 4
+
+
+def test_ensemble_early_exit_waits_for_a_running_detector():
+    started = threading.Event()
+    finished = threading.Event()
+
+    def slow():
+        started.set()
+        time.sleep(0.2)
+        finished.set()
+
+    attack = AttackDetector({"name": "attack"})
+    attack.score = lambda prompt, conversation="": 0.9 if started.wait(10) else 0.0  # type: ignore[assignment]
+    ens = AttackDetectorEnsemble([_calling_detector(slow), attack], consensus=1)
+
+    assert ens.evaluate("test") == (True, 0.9)
+    assert finished.is_set()  # nothing of this call is left in the shared pool
+
+
+# Run in its own process: forking inside the test runner would fork its threads and timers too.
+_FORK_AFTER_WARM_UP = """
+import os, signal
+from humanbound_firewall import AttackDetector, AttackDetectorEnsemble
+
+ens = AttackDetectorEnsemble([AttackDetector({"name": "no backend, scores 0.0"})])
+ens.evaluate("warm up")
+pid = os.fork()
+if pid == 0:
+    signal.alarm(10)  # ends the child if evaluate() hangs
+assert ens.evaluate("test") == (False, 0.0)
+if pid:
+    assert os.waitpid(pid, 0)[1] == 0
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_ensemble_works_in_a_forked_child():
+    # A server that warms up before it forks its workers: the parent's threads are not in the child.
+    subprocess.run([sys.executable, "-c", _FORK_AFTER_WARM_UP], check=True, timeout=30)
 
 
 # ────────────────────────────────────────────────────────────────
