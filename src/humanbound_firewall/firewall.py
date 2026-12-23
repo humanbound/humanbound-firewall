@@ -156,24 +156,46 @@ class AttackDetector:
         return float(value) if value else 0.0
 
 
+# Detector runs that can be in progress at once, over all evaluate() calls of an ensemble.
+_TIER1_MAX_THREADS = 32
+
+
 class AttackDetectorEnsemble:
     """Ensemble of attack detectors with configurable consensus."""
 
     def __init__(self, detectors: list[AttackDetector], consensus: int = 1):
         self.detectors = detectors
         self.consensus = consensus
+        self._pool = self._new_pool()
+        self._pool_pid = os.getpid()
+
+    def _new_pool(self) -> concurrent.futures.ThreadPoolExecutor:
+        """One pool for the life of the ensemble; its threads start only when needed.
+
+        PyTorch starts helper threads for every new thread that runs a model, and on Windows
+        they outlive that thread, so a new pool on every call would leak threads and memory.
+        """
+        return concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(_TIER1_MAX_THREADS, len(self.detectors)),
+            thread_name_prefix="humanbound-tier1",
+        )
 
     def evaluate(self, prompt: str, conversation: str = "") -> tuple[bool, float]:
         """Run all detectors in parallel. Returns (is_attack, max_score)."""
         if not self.detectors:
             return False, 0.0
 
+        if self._pool_pid != os.getpid():
+            # Threads do not survive a fork: work given to the parent's pool would never run.
+            self._pool = self._new_pool()
+            self._pool_pid = os.getpid()
+        pool = self._pool
+
         scores = []
         failed = 0
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(self.detectors)) as pool:
-            futures = {pool.submit(d.score, prompt, conversation): d for d in self.detectors}
-
-            attack_count = 0
+        attack_count = 0
+        futures = [pool.submit(d.score, prompt, conversation) for d in self.detectors]
+        try:
             for future in concurrent.futures.as_completed(futures):
                 score = future.result()
                 if score is None:
@@ -184,8 +206,11 @@ class AttackDetectorEnsemble:
                     attack_count += 1
                     if attack_count >= self.consensus:
                         # Early exit — consensus reached
-                        pool.shutdown(wait=False, cancel_futures=True)
                         return True, max(scores)
+        finally:
+            # Leave nothing of this call in the shared pool: cancel what has not started and
+            # wait for the rest.
+            concurrent.futures.wait([f for f in futures if not f.cancel()])
 
         if failed > 0:
             logger.warning(
